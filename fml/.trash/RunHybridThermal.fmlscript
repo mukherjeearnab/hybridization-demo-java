@@ -1,0 +1,12 @@
+virtualModel = load -r ["http://openflexo.org/test/TestResourceCenter/HybridThermal.fml"];
+service ResourceCenterService add_temp_rc;
+hybrid = new HybridThermal() with (name="demo");
+
+prediction = hybrid.step(100.0, 20.0, 1.0, -0.5);
+assert hybrid.temperatureSim > 981.39;
+assert hybrid.temperatureSim < 981.41;
+assert prediction > 980.89;
+assert prediction < 980.91;
+assert hybrid.temperatureHybrid == prediction;
+
+log "Hybrid temperature: " + prediction;

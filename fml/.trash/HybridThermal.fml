@@ -1,0 +1,18 @@
+@URI("http://openflexo.org/test/TestResourceCenter/HybridThermal.fml")
+public model HybridThermal {
+
+	double resistance = 0.5;
+	double capacitance = 100.0;
+	double temperatureSim = 1000.0;
+	double temperatureHybrid = 1000.0;
+
+	public double step(double power, double ambient, double dt, double residualCorrection) {
+		double nextTemperature = temperatureSim
+			+ (parameters.dt / capacitance)
+			* (parameters.power - (temperatureSim - parameters.ambient) / resistance);
+
+		temperatureSim = nextTemperature;
+		temperatureHybrid = temperatureSim + parameters.residualCorrection;
+		return temperatureHybrid;
+	}
+}
