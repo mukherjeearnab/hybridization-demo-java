@@ -1,0 +1,378 @@
+// =====================================================================================
+// Fragment to paste inside `model ModelIdentityCards { ... }`
+// =====================================================================================
+
+
+/**
+    * An identity card for a hybrid model: lists the predictive models it combines and
+    * describes how their outputs feed each other's inputs.
+    * The connections describe wiring only: they do not run the models, move values,
+    * or set the execution order.
+    */
+public concept HybridModel extends ModelMIC {
+    ModelMIC[0,*] predictiveModels with ConceptInstance(virtualModelInstance=container);
+    private ModelConnections connections with ConceptInstance(virtualModelInstance=container);
+
+    create(String aName, String aDescription) {
+        super(parameters.aName, parameters.aDescription);
+        this.connections = new ModelConnections();
+    }
+
+    /** Adds a predictive model to this hybrid model and returns it. */
+    public ModelMIC addPredictiveModel(ModelMIC aModel) {
+        predictiveModels.add(parameters.aModel);
+        return parameters.aModel;
+    }
+
+    /** The wiring created so far (Java: read-only view). */
+    public List<ModelLink> getLinks() {
+        return connections.links;
+    }
+
+    /**
+        * Connects an output to an input on a different predictive model. Each variable must belong
+        * to exactly one model of the hybrid (declared directly or inside nested ports). Same data
+        * type, precision, shape and UCUM unit code are required. One output can feed several inputs,
+        * but each input can have only one incoming link.
+        * Returns the new link, or null (after logging the reason) if the connection is invalid.
+        */
+    public ModelLink connectVariables(PortVariable output, PortVariable input) {
+        return connections.connectVariables(predictiveModels, parameters.output, parameters.input);
+    }
+
+    /**
+        * Connects whole ports by matching variable paths (not list positions), e.g.
+        * outputs/detail/power matches inputs/detail/power; the ports' own names are not part of
+        * the match. All-or-nothing: if any pair is invalid, no link is added.
+        * Returns the created links, or null (after logging the reason) if invalid.
+        */
+    public List<ModelLink> connectPorts(Port outputPort, Port inputPort) {
+        return connections.connectPorts(predictiveModels, parameters.outputPort, parameters.inputPort);
+    }
+}
+
+// =====================================================================================
+// package model.mic.hybridModel
+// =====================================================================================
+
+/**
+    * One directed connection, from output to input.
+    * A whole-port connection is stored as one ModelLink per matched variable pair.
+    */
+public concept ModelLink {
+    PortVariable output with ConceptInstance(virtualModelInstance=container);
+    PortVariable input with ConceptInstance(virtualModelInstance=container);
+
+    create(PortVariable anOutput, PortVariable anInput) {
+        output = parameters.anOutput;
+        input = parameters.anInput;
+    }
+}
+
+/** Helper replacing the Java Map<List<String>, PortVariable>: a variable and its path inside a port. */
+public concept PathedVariable {
+    List<String> path;
+    PortVariable variable with ConceptInstance(virtualModelInstance=container);
+
+    create(List<String> aPath, PortVariable aVariable) {
+        path = parameters.aPath;
+        variable = parameters.aVariable;
+    }
+}
+
+/** Validates and stores the wiring for one hybrid model. */
+public concept ModelConnections {
+    ModelLink[0,*] links with ConceptInstance(virtualModelInstance=container);
+
+    create() {
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Public operations
+    // ---------------------------------------------------------------------------------
+
+    public ModelLink connectVariables(List<ModelMIC> models, PortVariable output, PortVariable input) {
+        ModelMIC source = this.variableOwner(parameters.models, parameters.output);
+        if (source == null) {
+            return null;
+        }
+        ModelMIC target = this.variableOwner(parameters.models, parameters.input);
+        if (target == null) {
+            return null;
+        }
+        String error = this.checkLink(source, parameters.output, target, parameters.input);
+        if (error != null) {
+            log ("Invalid link: " + error);
+            return null;
+        }
+        ModelLink link = new ModelLink(parameters.output, parameters.input);
+        links.add(link);
+        return link;
+    }
+
+    public List<ModelLink> connectPorts(List<ModelMIC> models, Port outputPort, Port inputPort) {
+        ModelMIC source = this.portOwner(parameters.models, parameters.outputPort, "output port");
+        if (source == null) {
+            return null;
+        }
+        ModelMIC target = this.portOwner(parameters.models, parameters.inputPort, "input port");
+        if (target == null) {
+            return null;
+        }
+
+        List<PathedVariable> outputs = new ArrayList<PathedVariable>();
+        List<PathedVariable> inputs = new ArrayList<PathedVariable>();
+        String error = this.collectVariables(parameters.outputPort, new ArrayList<String>(), new ArrayList<Port>(), outputs);
+        if (error != null) {
+            log ("Invalid link: " + error);
+            return null;
+        }
+        error = this.collectVariables(parameters.inputPort, new ArrayList<String>(), new ArrayList<Port>(), inputs);
+        if (error != null) {
+            log ("Invalid link: " + error);
+            return null;
+        }
+
+        // The two ports must have the same nonempty set of variable paths
+        // (paths are unique inside each port, see collectVariables).
+        boolean matching = true;
+        if (outputs.size() == 0) {
+            matching = false;
+        }
+        if (outputs.size() != inputs.size()) {
+            matching = false;
+        }
+        if (matching) {
+            for (PathedVariable o : outputs) {
+                if (this.findByPath(inputs, o.path) == null) {
+                    matching = false;
+                }
+            }
+        }
+        if (!matching) {
+            log ("Ports must have matching, nonempty variable paths");
+            return null;
+        }
+
+        // Stage every link first so a failure in a later pair leaves the wiring unchanged.
+        List<ModelLink> pending = new ArrayList<ModelLink>();
+        List<PortVariable> destinations = new ArrayList<PortVariable>();
+        for (PathedVariable o : outputs) {
+            PortVariable outVar = o.variable;
+            PortVariable inVar = this.findByPath(inputs, o.path).variable;
+            // Port ownership alone does not rule out a variable shared with another model.
+            if (this.variableOwner(parameters.models, outVar) == null) {
+                return null;
+            }
+            if (this.variableOwner(parameters.models, inVar) == null) {
+                return null;
+            }
+            if (destinations.contains(inVar)) {
+                log ("The same input appears at multiple port paths: " + inVar.name);
+                return null;
+            }
+            destinations.add(inVar);
+            String linkError = this.checkLink(source, outVar, target, inVar);
+            if (linkError != null) {
+                log ("Invalid link: " + linkError);
+                return null;
+            }
+            pending.add(new ModelLink(outVar, inVar));
+        }
+        for (ModelLink l : pending) {
+            links.add(l);
+        }
+        return pending;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Validation. Returns an error message, or null when the link is valid.
+    // ---------------------------------------------------------------------------------
+
+    private String checkLink(ModelMIC source, PortVariable output, ModelMIC target, PortVariable input) {
+        if (parameters.source == parameters.target) {
+            return "A link must connect two distinct models";
+        }
+        String endpoints = parameters.source.name + "." + parameters.output.name + " -> " + parameters.target.name + "." + parameters.input.name;
+
+        if (parameters.output.inOut != "OUT") {
+            return "Expected OUT -> IN: " + endpoints;
+        }
+        if (parameters.input.inOut != "IN") {
+            return "Expected OUT -> IN: " + endpoints;
+        }
+
+        boolean typesOk = true;
+        if (parameters.output.dataType == null) {
+            typesOk = false;
+        }
+        if (parameters.input.dataType == null) {
+            typesOk = false;
+        }
+        if (typesOk) {
+            if (parameters.output.dataType.typeName != parameters.input.dataType.typeName) {
+                typesOk = false;
+            }
+            if (parameters.output.dataType.precision != parameters.input.dataType.precision) {
+                typesOk = false;
+            }
+            if (!parameters.output.dataType.shape.equals(parameters.input.dataType.shape)) {
+                typesOk = false;
+            }
+        }
+        if (!typesOk) {
+            return "Incompatible data types: " + endpoints;
+        }
+
+        boolean unitsOk = true;
+        if (parameters.output.unit == null) {
+            unitsOk = false;
+        }
+        if (parameters.input.unit == null) {
+            unitsOk = false;
+        }
+        if (unitsOk) {
+            if (parameters.output.unit.ucumCode != parameters.input.unit.ucumCode) {
+                unitsOk = false;
+            }
+        }
+        if (!unitsOk) {
+            return "Incompatible units: " + endpoints;
+        }
+
+        for (ModelLink existing : links) {
+            if (existing.input == parameters.input) {
+                return "Input already connected: " + endpoints;
+            }
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Ownership
+    // ---------------------------------------------------------------------------------
+
+    /** The single model of the hybrid owning the variable, or null (after logging why). */
+    private ModelMIC variableOwner(List<ModelMIC> models, PortVariable aVariable) {
+        String endpoint = "null variable";
+        if (parameters.aVariable != null) {
+            endpoint = "variable " + parameters.aVariable.name;
+        }
+        ModelMIC owner = null;
+        for (ModelMIC m : parameters.models) {
+            if (m != null) {
+                if (m != owner) {
+                    if (this.owns(m, parameters.aVariable)) {
+                        if (owner != null) {
+                            log ("Multiple models own " + endpoint);
+                            return null;
+                        }
+                        owner = m;
+                    }
+                }
+            }
+        }
+        if (owner == null) {
+            log ("No model in this hybrid owns " + endpoint);
+            return null;
+        }
+        return owner;
+    }
+
+    /** The single model of the hybrid owning the port, or null (after logging why). */
+    private ModelMIC portOwner(List<ModelMIC> models, Port aPort, String endpoint) {
+        ModelMIC owner = null;
+        for (ModelMIC m : parameters.models) {
+            if (m != null) {
+                if (m != owner) {
+                    if (this.allPorts(m).contains(parameters.aPort)) {
+                        if (owner != null) {
+                            log ("Multiple models own " + parameters.endpoint);
+                            return null;
+                        }
+                        owner = m;
+                    }
+                }
+            }
+        }
+        if (owner == null) {
+            log ("No model in this hybrid owns " + parameters.endpoint);
+            return null;
+        }
+        return owner;
+    }
+
+    /** Ownership means the exact variable is declared on the model or in one of its ports. */
+    private boolean owns(ModelMIC aModel, PortVariable aVariable) {
+        if (parameters.aVariable == null) {
+            return false;
+        }
+        if (parameters.aModel.ports.variables.contains(parameters.aVariable)) {
+            return true;
+        }
+        for (Port p : this.allPorts(parameters.aModel)) {
+            if (p.variables.contains(parameters.aVariable)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** All ports of a model, at any nesting depth (each visited once, so cycles are harmless). */
+    private List<Port> allPorts(ModelMIC aModel) {
+        List<Port> visited = new ArrayList<Port>();
+        for (Port p : parameters.aModel.ports.ports) {
+            this.collectPorts(p, visited);
+        }
+        return visited;
+    }
+
+    private void collectPorts(Port aPort, List<Port> visited) {
+        if (!parameters.visited.contains(parameters.aPort)) {
+            parameters.visited.add(parameters.aPort);
+            for (Port child : parameters.aPort.ports) {
+                this.collectPorts(child, parameters.visited);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Variable paths. Path segments are list elements (not a joined string), so a name
+    // containing a separator cannot collide with nesting.
+    // ---------------------------------------------------------------------------------
+
+    /** Collects every variable under aPort with its path. Returns an error message or null. */
+    private String collectVariables(Port aPort, List<String> path, List<Port> ancestors, List<PathedVariable> collected) {
+        if (parameters.ancestors.contains(parameters.aPort)) {
+            return "Cyclic port nesting at " + parameters.path;
+        }
+        parameters.ancestors.add(parameters.aPort);
+        for (PortVariable v : parameters.aPort.variables) {
+            List<String> variablePath = new ArrayList<String>(parameters.path);
+            variablePath.add(v.name);
+            if (this.findByPath(parameters.collected, variablePath) != null) {
+                return "Ambiguous variable path: " + variablePath;
+            }
+            parameters.collected.add(new PathedVariable(variablePath, v));
+        }
+        for (Port child : parameters.aPort.ports) {
+            List<String> childPath = new ArrayList<String>(parameters.path);
+            childPath.add(child.name);
+            String error = this.collectVariables(child, childPath, parameters.ancestors, parameters.collected);
+            if (error != null) {
+                return error;
+            }
+        }
+        parameters.ancestors.remove(parameters.aPort);
+        return null;
+    }
+
+    private PathedVariable findByPath(List<PathedVariable> entries, List<String> aPath) {
+        for (PathedVariable e : parameters.entries) {
+            if (e.path.equals(parameters.aPath)) {
+                return e;
+            }
+        }
+        return null;
+    }
+}

@@ -1,0 +1,518 @@
+/**
+ * FML translation of the Java packages
+ *   model.description
+ *   model.portsInternalVariablesAndParameters (+ .groups, .variables)
+ *   model.mic (+ .hybridModel)
+ *
+ * Translation conventions (FML has no direct equivalent for these Java features):
+ *  - Java packages        -> one FML model, sections below mirror the packages
+ *  - static constants     -> model-level factory behaviours (watt(), real64(), ...)
+ *  - method overloading   -> distinct names (addVariable/addPort, connectVariables/connectPorts)
+ *  - throw IllegalArgumentException -> log the message and return null
+ *  - streams / Map / Deque / lambdas -> plain loops and recursion over lists
+ *  - fluent generic "self()" -> with...() behaviours returning ValueDescription
+ *  - "model", "in", "from", "with"... are FML keywords -> parameters are named aXxx
+ *  - behaviour arguments are always read as parameters.argName (never the bare name);
+ *    properties named "parameters" are therefore always accessed as this.parameters
+ */
+
+use org.openflexo.foundation.fml.rt.FMLRTModelSlot as FMLRT;
+
+import java.lang.String;
+import java.lang.Double;
+import java.lang.Integer;
+import java.util.List;
+import java.util.ArrayList;
+
+@URI("http://example.org/mic/ModelIdentityCards.fml")
+@Version("0.1")
+@Description("Model Identity Cards: ports, internal variables, parameters, hybrid wiring")
+public model ModelIdentityCards {
+
+	// =====================================================================================
+	// Factories replacing the Java "static final" constants
+	// (each call returns a fresh instance instead of one shared singleton)
+	// =====================================================================================
+
+	public DataType real64() {
+		return new DataType::scalar("Real", "float64");
+	}
+
+	public DataType real32() {
+		return new DataType::scalar("Real", "float32");
+	}
+
+	public DataType stringType() {
+		return new DataType::scalar("String", "utf-8");
+	}
+
+	/** Creates a float32 tensor type with the given shape, e.g. tensor([4, 3]). */
+	public DataType tensor(List<Integer> aShape) {
+		return new DataType::withShape("Real", "float32", parameters.aShape);
+	}
+
+	public Unit watt() {
+		return new Unit("W", "W");
+	}
+
+	public Unit degC() {
+		return new Unit("degC", "Cel");
+	}
+
+	/** Used for temperature DIFFERENCES. */
+	public Unit kelvin() {
+		return new Unit("K", "K");
+	}
+
+	public Unit kelvinPerWatt() {
+		return new Unit("K/W", "K/W");
+	}
+
+	public Unit joulePerKelvin() {
+		return new Unit("J/K", "J/K");
+	}
+
+	public Unit kelvinPerSecond() {
+		return new Unit("K/s", "K/s");
+	}
+
+	/** "no unit" (dimensionless). */
+	public Unit one() {
+		return new Unit("1", "1");
+	}
+
+	// =====================================================================================
+	// package model.description
+	// =====================================================================================
+
+	/**
+	 * The data type of a value.
+	 * - typeName: kind of value, e.g. "Real" or "String"
+	 * - precision: "float64" (simulators), "float32" (neural networks), ...
+	 * - shape: empty for a scalar; otherwise the size of each dimension of a tensor
+	 */
+	public concept DataType {
+		String typeName;
+		String precision;
+		List<Integer> shape;
+
+		/** Scalar type (empty shape). */
+		create::scalar(String aTypeName, String aPrecision) {
+			typeName = parameters.aTypeName;
+			precision = parameters.aPrecision;
+			shape = new ArrayList<Integer>();
+		}
+
+		/** Tensor type with the given shape. */
+		create::withShape(String aTypeName, String aPrecision, List<Integer> aShape) {
+			typeName = parameters.aTypeName;
+			precision = parameters.aPrecision;
+			shape = parameters.aShape;
+		}
+
+		/** Total number of elements, e.g. 4 x 3 = 12 (1 for a scalar). */
+		public int count() {
+			int n = 1;
+			for (Integer s : shape) {
+				n = n * s;
+			}
+			return n;
+		}
+
+		/** E.g. "Real(float64)" or "Real(float32)[4, 3]". */
+		public String toText() {
+			String text = typeName + "(" + precision + ")";
+			if (shape.size() > 0) {
+				text = text + shape;
+			}
+			return text;
+		}
+	}
+
+	/** A physical unit: symbol ("degC") + UCUM code ("Cel"). */
+	public concept Unit {
+		String symbol;
+		String ucumCode;
+
+		create(String aSymbol, String aUcumCode) {
+			symbol = parameters.aSymbol;
+			ucumCode = parameters.aUcumCode;
+		}
+
+		public String toText() {
+			return symbol;
+		}
+	}
+
+	/**
+	 * The range of values for which a model is valid.
+	 * min or max may be null, meaning "no limit on that side".
+	 */
+	public concept RangeDomain {
+		Double min;
+		Double max;
+		String kind;          // e.g. "physical", "operational", "training envelope"
+		String description;
+
+		create(Double aMin, Double aMax, String aKind, String aDescription) {
+			min = parameters.aMin;
+			max = parameters.aMax;
+			kind = parameters.aKind;
+			description = parameters.aDescription;
+		}
+
+		/** True if x lies inside the range (nested ifs: no reliance on short-circuit evaluation). */
+		public boolean contains(double x) {
+			if (min != null) {
+				if (parameters.x < min) {
+					return false;
+				}
+			}
+			if (max != null) {
+				if (parameters.x > max) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		/** E.g. "[0.0, 500.0] (physical: heater rating)"; an open side is shown as -inf / +inf. */
+		public String toText() {
+			String lo = "-inf";
+			String hi = "+inf";
+			if (min != null) {
+				lo = "" + min;
+			}
+			if (max != null) {
+				hi = "" + max;
+			}
+			return "[" + lo + ", " + hi + "] (" + kind + ": " + description + ")";
+		}
+	}
+
+	/** How uncertain a value is, e.g. a "normal" distribution with standard deviation 0.5. */
+	public concept Uncertainty {
+		String distribution;  // e.g. "normal", "uniform"
+		double stdDev;        // in the unit of the value
+		String source;        // e.g. "sensor accuracy"
+
+		create(String aDistribution, double aStdDev, String aSource) {
+			distribution = parameters.aDistribution;
+			stdDev = parameters.aStdDev;
+			source = parameters.aSource;
+		}
+
+		public String toText() {
+			return distribution + "(stdDev " + stdDev + ", " + source + ")";
+		}
+	}
+
+	/**
+	 * Everything we know about ONE value of a model. Common parent of PortVariable,
+	 * InternalVariable and Parameter.
+	 * Only name, description, dataType and unit are required; the rest is optional (null).
+	 */
+	public abstract concept ValueDescription {
+		// required
+		String name;
+		String description;
+		DataType[1,1] dataType with ConceptInstance(virtualModelInstance=container);
+		Unit[1,1] unit with ConceptInstance(virtualModelInstance=container);
+
+		// optional
+		String quantityKind;   // e.g. "Power", "Temperature"
+		String semanticIRI;    // link to a shared vocabulary
+		Double defaultValue;
+		RangeDomain validityDomain with ConceptInstance(virtualModelInstance=container);
+		Uncertainty uncertainty with ConceptInstance(virtualModelInstance=container);
+
+		protected create(String aName, String aDescription, DataType aDataType, Unit aUnit) {
+			name = parameters.aName;
+			description = parameters.aDescription;
+			dataType = parameters.aDataType;
+			unit = parameters.aUnit;
+		}
+
+		// Chained setters: each stores the value and returns this concept instance.
+		public ValueDescription withQuantityKind(String aQuantityKind) {
+			quantityKind = parameters.aQuantityKind;
+			return this;
+		}
+
+		public ValueDescription withSemanticIRI(String aSemanticIRI) {
+			semanticIRI = parameters.aSemanticIRI;
+			return this;
+		}
+
+		public ValueDescription withDefault(double aDefaultValue) {
+			defaultValue = parameters.aDefaultValue;
+			return this;
+		}
+
+		public ValueDescription withValidity(RangeDomain aValidityDomain) {
+			validityDomain = parameters.aValidityDomain;
+			return this;
+		}
+
+		public ValueDescription withUncertainty(Uncertainty anUncertainty) {
+			uncertainty = parameters.anUncertainty;
+			return this;
+		}
+
+		/** E.g. "power : Real(float64) [W] - Applied heater power". */
+		public String headline() {
+			return name + " : " + dataType.toText() + " [" + unit.toText() + "] - " + description;
+		}
+
+		/** The optional details as "key: value" texts. */
+		protected List<String> details() {
+			List<String> d = new ArrayList<String>();
+			if (quantityKind != null) {
+				d.add("quantity: " + quantityKind);
+			}
+			if (semanticIRI != null) {
+				d.add("IRI: " + semanticIRI);
+			}
+			if (defaultValue != null) {
+				d.add("default: " + defaultValue);
+			}
+			if (validityDomain != null) {
+				d.add("valid: " + validityDomain.toText());
+			}
+			if (uncertainty != null) {
+				d.add("uncertainty: " + uncertainty.toText());
+			}
+			return d;
+		}
+
+		/** Logs the headline and, on the next line, all details (indented by "indent"). */
+		public void print(String indent) {
+			log (parameters.indent + this.headline());
+			List<String> d = this.details();
+			if (d.size() > 0) {
+				String text = "";
+				String separator = "";
+				for (String item : d) {
+					text = text + separator + item;
+					separator = ", ";
+				}
+				log (parameters.indent + "    " + text);
+			}
+		}
+	}
+
+	// =====================================================================================
+	// package model.portsInternalVariablesAndParameters.variables
+	// =====================================================================================
+
+	/** A value computed INSIDE a model, not visible as an input or output. */
+	public concept InternalVariable extends ValueDescription {
+		create(String aName, String aDescription, DataType aDataType, Unit aUnit) {
+			super(parameters.aName, parameters.aDescription, parameters.aDataType, parameters.aUnit);
+		}
+	}
+
+	/** A constant that configures the model. */
+	public concept Parameter extends ValueDescription {
+		create(String aName, String aDescription, DataType aDataType, Unit aUnit) {
+			super(parameters.aName, parameters.aDescription, parameters.aDataType, parameters.aUnit);
+		}
+	}
+
+	/**
+	 * A port variable: one value flowing INTO or OUT of the model.
+	 * inOut is the String "IN" or "OUT" (FML expressions cannot reference enum constants).
+	 */
+	public concept PortVariable extends ValueDescription {
+		String inOut;   // "IN" or "OUT"
+
+		create(String aName, String aDescription, String anInOut, DataType aDataType, Unit aUnit) {
+			super(parameters.aName, parameters.aDescription, parameters.aDataType, parameters.aUnit);
+			inOut = parameters.anInOut;
+			if (parameters.anInOut != "IN") {
+				if (parameters.anInOut != "OUT") {
+					log ("Direction of " + parameters.aName + " must be IN or OUT, got " + parameters.anInOut);
+				}
+			}
+		}
+
+		/** Puts the direction in front, e.g. "IN   power : Real(float64) [W] - ...". */
+		public String headline() {
+			String direction = "OUT ";
+			if (inOut == "IN") {
+				direction = "IN  ";
+			}
+			return direction + super.headline();
+		}
+	}
+
+	// =====================================================================================
+	// package model.portsInternalVariablesAndParameters.groups
+	// =====================================================================================
+
+	/** A named group of variables that belong together. */
+	public abstract concept GroupOfVariables {
+		String name;
+		String description;
+
+		create(String aName, String aDescription) {
+			name = parameters.aName;
+			description = parameters.aDescription;
+		}
+	}
+
+	/** A named group of port variables (a "connector with several pins"); ports can be nested. */
+	public concept Port extends GroupOfVariables {
+		PortVariable[0,*] variables with ConceptInstance(virtualModelInstance=container);
+		Port[0,*] ports with ConceptInstance(virtualModelInstance=container);
+
+		create(String aName, String aDescription) {
+			super(parameters.aName, parameters.aDescription);
+		}
+
+		/** Adds a variable to this port and returns it. */
+		public PortVariable addVariable(PortVariable aVariable) {
+			variables.add(parameters.aVariable);
+			return parameters.aVariable;
+		}
+
+		/** Adds a sub-port to this port and returns it. */
+		public Port addPort(Port aPort) {
+			ports.add(parameters.aPort);
+			return parameters.aPort;
+		}
+	}
+
+	/** A named group of internal variables; groups can be nested. */
+	public concept GroupOfInternalVariables extends GroupOfVariables {
+		InternalVariable[0,*] internalVariables with ConceptInstance(virtualModelInstance=container);
+		GroupOfInternalVariables[0,*] groups with ConceptInstance(virtualModelInstance=container);
+
+		create(String aName, String aDescription) {
+			super(parameters.aName, parameters.aDescription);
+		}
+
+		public InternalVariable addInternalVariable(InternalVariable aVariable) {
+			internalVariables.add(parameters.aVariable);
+			return parameters.aVariable;
+		}
+
+		public GroupOfInternalVariables addGroup(GroupOfInternalVariables aGroup) {
+			groups.add(parameters.aGroup);
+			return parameters.aGroup;
+		}
+	}
+
+	/** A named group of parameters; groups can be nested. */
+	public concept GroupOfParameters extends GroupOfVariables {
+		// NB: "parameters" is also FML's implicit name for a behaviour's arguments,
+		// so this property is always accessed as this.parameters
+		Parameter[0,*] parameters with ConceptInstance(virtualModelInstance=container);
+		GroupOfParameters[0,*] groups with ConceptInstance(virtualModelInstance=container);
+
+		create(String aName, String aDescription) {
+			super(parameters.aName, parameters.aDescription);
+		}
+
+		public Parameter addParameter(Parameter aParameter) {
+			this.parameters.add(parameters.aParameter);
+			return parameters.aParameter;
+		}
+
+		public GroupOfParameters addGroup(GroupOfParameters aGroup) {
+			groups.add(parameters.aGroup);
+			return parameters.aGroup;
+		}
+	}
+
+	// =====================================================================================
+	// package model.portsInternalVariablesAndParameters (top-level collections)
+	// =====================================================================================
+
+	/** A model's connection points: variables declared directly, or grouped in named ports. */
+	public concept Ports {
+		PortVariable[0,*] variables with ConceptInstance(virtualModelInstance=container);
+		Port[0,*] ports with ConceptInstance(virtualModelInstance=container);
+
+		create() {
+		}
+
+		public PortVariable addVariable(PortVariable aVariable) {
+			variables.add(parameters.aVariable);
+			return parameters.aVariable;
+		}
+
+		public Port addPort(Port aPort) {
+			ports.add(parameters.aPort);
+			return parameters.aPort;
+		}
+	}
+
+	/** Values computed inside a model; not connection endpoints. */
+	public concept InternalVariables {
+		InternalVariable[0,*] internalVariables with ConceptInstance(virtualModelInstance=container);
+		GroupOfInternalVariables[0,*] groups with ConceptInstance(virtualModelInstance=container);
+
+		create() {
+		}
+
+		public InternalVariable addInternalVariable(InternalVariable aVariable) {
+			internalVariables.add(parameters.aVariable);
+			return parameters.aVariable;
+		}
+
+		public GroupOfInternalVariables addGroup(GroupOfInternalVariables aGroup) {
+			groups.add(parameters.aGroup);
+			return parameters.aGroup;
+		}
+	}
+
+	/** Constants that configure a model. */
+	public concept Parameters {
+		Parameter[0,*] parameters with ConceptInstance(virtualModelInstance=container);
+		GroupOfParameters[0,*] groups with ConceptInstance(virtualModelInstance=container);
+
+		create() {
+		}
+
+		public Parameter addParameter(Parameter aParameter) {
+			this.parameters.add(parameters.aParameter);
+			return parameters.aParameter;
+		}
+
+		public GroupOfParameters addGroup(GroupOfParameters aGroup) {
+			groups.add(parameters.aGroup);
+			return parameters.aGroup;
+		}
+	}
+
+	// =====================================================================================
+	// package model.mic
+	// =====================================================================================
+
+	/**
+	 * ModelMIC = "Abstract Model Identity Card".
+	 * Describes WHAT the model is (name, description), WHICH values go in and out (ports),
+	 * WHICH values exist inside it (internalVariables) and WHICH constants configure it (parameters).
+	 * Abstract: only PredictiveModel and HybridModel are instantiated.
+	 */
+	public concept ModelMIC {
+		String name;         // short identifier, e.g. "ThermalPlant"
+		String description;  // one sentence explaining the model
+
+		// Each model gets its own (initially empty) collections.
+		Ports ports with ConceptInstance(virtualModelInstance=container);
+		InternalVariables internalVariables with ConceptInstance(virtualModelInstance=container);
+		Parameters parameters with ConceptInstance(virtualModelInstance=container);
+
+		create(String aName, String aDescription) {
+			name = parameters.aName;
+			description = parameters.aDescription;
+			this.ports = new Ports();
+			this.internalVariables = new InternalVariables();
+			this.parameters = new Parameters();
+		}
+	}
+
+	
+}

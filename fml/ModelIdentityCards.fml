@@ -514,4 +514,792 @@ public model ModelIdentityCards {
          this.params = new Parameters();
       }
    }
+
+
+   // =====================================================================================
+   // package model.sim
+   // =====================================================================================
+
+   /** The current runtime value of one port variable of a simulation model. */
+   public concept VariableValue {
+      PortVariable variable with ConceptInstance(virtualModelInstance=container);
+      double value;
+
+      create(PortVariable aVariable, double aValue) {
+         variable = parameters.aVariable;
+         value = parameters.aValue;
+      }
+   }
+
+   /**
+   * A simulation model (e.g. Modelica / FMU based).
+   * Abstract: the numerical computation of one step is technology-specific and is supplied
+   * by the concrete subconcept (e.g. ThermalModel) by implementing computeStep().
+   */
+   public abstract concept SimulationModel extends ModelMIC {
+
+      // --- experiment configuration ---
+      double startTime;
+      double stopTime;
+      double stepSize;
+
+      // --- runtime state ---
+      double currentTime;
+      String status;
+      VariableValue[0,*] variableValues with ConceptInstance(virtualModelInstance=container);
+
+      create(String aName, String aDescription) {
+         super(parameters.aName, parameters.aDescription);
+         startTime = 0.0;
+         stopTime = 0.0;
+         stepSize = 0.0;
+         currentTime = 0.0;
+         status = "CREATED";
+      }
+
+      // ---------------------------------------------------------------------------------
+      // Lifecycle
+      // ---------------------------------------------------------------------------------
+
+      /** Defines the simulated time span and the (fixed) communication step size. */
+      public void setupExperiment(double aStartTime, double aStopTime, double aStepSize) {
+         if (parameters.aStepSize <= 0.0) {
+            log ("Step size must be positive");
+            return;
+         }
+         if (parameters.aStopTime <= aStartTime) {
+            log ("Stop time must be after start time");
+            return;
+         }
+         startTime = parameters.aStartTime;
+         stopTime = parameters.aStopTime;
+         stepSize = parameters.aStepSize;
+         status = "CONFIGURED";
+      }
+
+      /** Moves to start time and loads the default value of every port variable that has one. */
+      public void initialize() {
+         if (status != "CONFIGURED") {
+            log ("setupExperiment() must be called before initialize()");
+            return;
+         }
+         variableValues.clear();
+         currentTime = startTime;
+         for (PortVariable v : this.ports.variables) {
+            this.loadDefault(v);
+         }
+         for (Port p : this.ports.ports) {
+            this.loadPortDefaults(p);
+         }
+         status = "INITIALIZED";
+      }
+
+      /** Advances the simulation by one step. Returns false if no step was performed. */
+      public boolean step() {
+         if (status != "INITIALIZED") {
+            log ("initialize() must be called before step()");
+            return false;
+         }
+         if (!this.hasNextStep()) {
+            status = "FINISHED";
+            return false;
+         }
+         this.computeStep(currentTime, stepSize);
+         currentTime = currentTime + stepSize;
+         if (!this.hasNextStep()) {
+            status = "FINISHED";
+         }
+         return true;
+      }
+
+      /** Runs steps until the stop time is reached. */
+      public void run() {
+         while (this.step()) {
+         }
+      }
+
+      /** True while one more full step fits before the stop time (small tolerance for rounding). */
+      public boolean hasNextStep() {
+         return currentTime + stepSize <= stopTime + 0.000000001;
+      }
+
+      /** Goes back to the configured state: time rewound, values cleared. */
+      public void reset() {
+         variableValues.clear();
+         currentTime = startTime;
+         status = "CONFIGURED";
+      }
+
+      /** Ends the experiment. */
+      public void terminate() {
+         status = "TERMINATED";
+      }
+
+      public boolean isFinished() {
+         return status == "FINISHED";
+      }
+
+      // ---------------------------------------------------------------------------------
+      // Variable access
+      // ---------------------------------------------------------------------------------
+
+      /** Sets the value of an input variable, warning if it leaves its validity domain. */
+      public void setInput(PortVariable aVariable, double aValue) {
+         if (parameters.aVariable.inOut != InOut.IN) {
+            log ("Not an input variable: " + parameters.aVariable.name);
+            return;
+         }
+         if (parameters.aVariable.validityDomain != null) {
+            if (!aVariable.validityDomain.contains(parameters.aValue)) {
+               log ("Warning: " + parameters.aVariable.name + " = " + parameters.aValue + " is outside its validity domain "
+                     + parameters.aVariable.validityDomain.toText());
+            }
+         }
+         this.store(parameters.aVariable, parameters.aValue);
+      }
+
+      /** Current value of any port variable, or null if it has no value yet. */
+      public Double getValue(PortVariable aVariable) {
+         VariableValue found = this.findValue(parameters.aVariable);
+         if (found == null) {
+            return null;
+         }
+         return found.value;
+      }
+
+      // ---------------------------------------------------------------------------------
+      // To be implemented by the concrete simulation model
+      // ---------------------------------------------------------------------------------
+
+      /**
+      * Computes one step from aTime to aTime + aStepSize: reads inputs with getValue(),
+      * writes outputs with store().
+      */
+      protected abstract void computeStep(double aTime, double aStepSize);
+
+      // ---------------------------------------------------------------------------------
+      // Helpers
+      // ---------------------------------------------------------------------------------
+
+      /** Creates or updates the stored value of a variable (also used to write outputs). */
+      protected void store(PortVariable aVariable, double aValue) {
+         VariableValue existing = this.findValue(parameters.aVariable);
+         if (existing == null) {
+            variableValues.add(new VariableValue(parameters.aVariable, parameters.aValue));
+         }
+         else {
+            existing.value = parameters.aValue;
+         }
+      }
+
+      protected VariableValue findValue(PortVariable aVariable) {
+         for (VariableValue v : variableValues) {
+            if (v.variable == parameters.aVariable) {
+               return v;
+            }
+         }
+         return null;
+      }
+
+      protected void loadDefault(PortVariable aVariable) {
+         if (parameters.aVariable.defaultValue != null) {
+            this.store(parameters.aVariable, parameters.aVariable.defaultValue);
+         }
+      }
+
+      protected void loadPortDefaults(Port aPort) {
+         for (PortVariable v : parameters.aPort.variables) {
+            this.loadDefault(v);
+         }
+         for (Port child : parameters.aPort.ports) {
+            this.loadPortDefaults(child);
+         }
+      }
+   }
+
+
+   /**
+   * A machine-learning model (e.g. PyTorch).
+   * Abstract: loading weights, one inference and one training epoch are framework-specific and
+   * are supplied by the concrete subconcept (e.g. ResidualMLP) through three hooks:
+   * loadWeights(), computeInference() and trainEpoch().
+   *
+   * An ML model is only trustworthy inside its training envelope (the validityDomain of its
+   * input variables); predict() checks it and warns when the inputs are an extrapolation.
+   */
+   public abstract concept MlModel extends ModelMIC {
+
+      // --- identification ---
+      String framework;   // e.g. "PyTorch"
+      String modelPath;   // where the weights were loaded from
+
+      // --- runtime state ---
+      String status;
+      int trainedEpochs;
+      double lastLoss;
+      boolean insideEnvelope;   // result of the last input validation
+      VariableValue[0,*] variableValues with ConceptInstance(virtualModelInstance=container);
+
+      create(String aName, String aDescription) {
+         super(parameters.aName, parameters.aDescription);
+         status = "CREATED";
+         trainedEpochs = 0;
+         lastLoss = 0.0;
+         insideEnvelope = true;
+      }
+
+      // ---------------------------------------------------------------------------------
+      // Lifecycle
+      // ---------------------------------------------------------------------------------
+
+      /** Loads trained weights. Returns true on success. */
+      public boolean load(String aModelPath) {
+         if (!this.loadWeights(parameters.aModelPath)) {
+            log ("Could not load weights from " + parameters.aModelPath);
+            return false;
+         }
+         modelPath = parameters.aModelPath;
+         status = "LOADED";
+         return true;
+      }
+
+      /** Forgets the loaded weights and every stored value. */
+      public void unload() {
+         variableValues.clear();
+         modelPath = null;
+         status = "CREATED";
+      }
+
+      /** Trains for anEpochCount more epochs (from scratch or continuing a loaded model). */
+      public void train(int anEpochCount) {
+         if (parameters.anEpochCount <= 0) {
+            log ("The number of epochs must be positive");
+            return;
+         }
+         int done = 0;
+         while (done < parameters.anEpochCount) {
+            lastLoss = this.trainEpoch(trainedEpochs);
+            trainedEpochs = trainedEpochs + 1;
+            done = done + 1;
+         }
+         status = "TRAINED";
+      }
+
+      /**
+      * Runs one inference: validates the inputs, then reads them with getValue() and writes the
+      * outputs with store() inside computeInference(). Returns false if nothing was computed.
+      */
+      public boolean predict() {
+         if (status != "LOADED") {
+            if (status != "TRAINED") {
+               log ("load() or train() must be called before predict()");
+               return false;
+            }
+         }
+         insideEnvelope = true;
+         if (!this.validateInputs()) {
+            log ("Prediction aborted: some inputs have no value");
+            return false;
+         }
+         if (!insideEnvelope) {
+            log ("Warning: inputs are outside the training envelope, the prediction is an extrapolation");
+         }
+         this.computeInference();
+         return true;
+      }
+
+      /** True if the last predict() saw every input inside its validity domain. */
+      public boolean isInsideEnvelope() {
+         return insideEnvelope;
+      }
+
+      // ---------------------------------------------------------------------------------
+      // Variable access
+      // ---------------------------------------------------------------------------------
+
+      public void setInput(PortVariable aVariable, double aValue) {
+         if (parameters.aVariable.inOut != InOut.IN) {
+            log ("Not an input variable: " + parameters.aVariable.name);
+            return;
+         }
+         this.store(parameters.aVariable, parameters.aValue);
+      }
+
+      /** Current value of any port variable, or null if it has no value yet. */
+      public Double getValue(PortVariable aVariable) {
+         VariableValue found = this.findValue(parameters.aVariable);
+         if (found == null) {
+            return null;
+         }
+         return found.value;
+      }
+
+      // ---------------------------------------------------------------------------------
+      // To be implemented by the concrete ML model
+      // ---------------------------------------------------------------------------------
+
+      /** Loads the weights found at aPath into the framework. Returns true on success. */
+      protected abstract boolean loadWeights(String aPath);
+
+      /** One forward pass: reads inputs with getValue(), writes outputs with store(). */
+      protected abstract void computeInference();
+
+      /** Trains one epoch (anEpoch counts from 0) and returns the resulting loss. */
+      protected abstract double trainEpoch(int anEpoch);
+
+      // ---------------------------------------------------------------------------------
+      // Input validation: every input needs a value; values outside the validity domain
+      // (the training envelope) only clear insideEnvelope.
+      // ---------------------------------------------------------------------------------
+
+      protected boolean validateInputs() {
+         boolean ok = true;
+         for (PortVariable v : this.ports.variables) {
+            if (!this.validateVariable(v)) {
+               ok = false;
+            }
+         }
+         for (Port p : this.ports.ports) {
+            if (!this.validatePort(p)) {
+               ok = false;
+            }
+         }
+         return ok;
+      }
+
+      protected boolean validatePort(Port aPort) {
+         boolean ok = true;
+         for (PortVariable v : parameters.aPort.variables) {
+            if (!this.validateVariable(v)) {
+               ok = false;
+            }
+         }
+         for (Port child : parameters.aPort.ports) {
+            if (!this.validatePort(child)) {
+               ok = false;
+            }
+         }
+         return ok;
+      }
+
+      protected boolean validateVariable(PortVariable aVariable) {
+         if (parameters.aVariable.inOut != InOut.IN) {
+            return true;
+         }
+         Double current = this.getValue(parameters.aVariable);
+         if (current == null) {
+            log ("No value for input " + parameters.aVariable.name);
+            return false;
+         }
+         if (parameters.aVariable.validityDomain != null) {
+            if (!parameters.aVariable.validityDomain.contains(current)) {
+               log ("Input " + parameters.aVariable.name + " = " + current + " is outside its validity domain "
+                     + parameters.aVariable.validityDomain.toText());
+               insideEnvelope = false;
+            }
+         }
+         return true;
+      }
+
+      // ---------------------------------------------------------------------------------
+      // Helpers (same as in SimulationModel)
+      // ---------------------------------------------------------------------------------
+
+      /** Creates or updates the stored value of a variable (also used to write outputs). */
+      protected void store(PortVariable aVariable, double aValue) {
+         VariableValue existing = this.findValue(parameters.aVariable);
+         if (existing == null) {
+            variableValues.add(new VariableValue(parameters.aVariable, parameters.aValue));
+         }
+         else {
+            existing.value = parameters.aValue;
+         }
+      }
+
+      protected VariableValue findValue(PortVariable aVariable) {
+         for (VariableValue v : variableValues) {
+            if (v.variable == parameters.aVariable) {
+               return v;
+            }
+         }
+         return null;
+      }
+   }
+
+
+
+
+	/**
+	 * An identity card for a hybrid model: lists the predictive models it combines and
+	 * describes how their outputs feed each other's inputs.
+	 * The connections describe wiring only: they do not run the models, move values,
+	 * or set the execution order.
+	 */
+	public concept HybridModel extends ModelMIC {
+		PredictiveModel[0,*] predictiveModels with ConceptInstance(virtualModelInstance=container);
+		private ModelConnections connections with ConceptInstance(virtualModelInstance=container);
+
+		create(String aName, String aDescription) {
+			super(parameters.aName, parameters.aDescription);
+			this.connections = new ModelConnections();
+		}
+
+		/** Adds a predictive model to this hybrid model and returns it. */
+		public PredictiveModel addPredictiveModel(PredictiveModel aModel) {
+			predictiveModels.add(parameters.aModel);
+			return parameters.aModel;
+		}
+
+		/** The wiring created so far (Java: read-only view). */
+		public List<ModelLink> getLinks() {
+			return connections.links;
+		}
+
+		/**
+		 * Connects an output to an input on a different predictive model. Each variable must belong
+		 * to exactly one model of the hybrid (declared directly or inside nested ports). Same data
+		 * type, precision, shape and UCUM unit code are required. One output can feed several inputs,
+		 * but each input can have only one incoming link.
+		 * Returns the new link, or null (after logging the reason) if the connection is invalid.
+		 */
+		public ModelLink connectVariables(PortVariable output, PortVariable input) {
+			return connections.connectVariables(predictiveModels, parameters.output, parameters.input);
+		}
+
+		/**
+		 * Connects whole ports by matching variable paths (not list positions), e.g.
+		 * outputs/detail/power matches inputs/detail/power; the ports' own names are not part of
+		 * the match. All-or-nothing: if any pair is invalid, no link is added.
+		 * Returns the created links, or null (after logging the reason) if invalid.
+		 */
+		public List<ModelLink> connectPorts(Port outputPort, Port inputPort) {
+			return connections.connectPorts(predictiveModels, parameters.outputPort, parameters.inputPort);
+		}
+	}
+
+	// =====================================================================================
+	// package model.mic.hybridModel
+	// =====================================================================================
+
+	// /**
+	//  * One directed connection, from output to input.
+	//  * A whole-port connection is stored as one ModelLink per matched variable pair.
+	//  */
+	// public concept ModelLink {
+	// 	PortVariable output with ConceptInstance(virtualModelInstance=container);
+	// 	PortVariable input with ConceptInstance(virtualModelInstance=container);
+
+	// 	create(PortVariable anOutput, PortVariable anInput) {
+	// 		output = parameters.anOutput;
+	// 		input = parameters.anInput;
+	// 	}
+	// }
+
+	// /** Helper replacing the Java Map<List<String>, PortVariable>: a variable and its path inside a port. */
+	// public concept PathedVariable {
+	// 	List<String> path;
+	// 	PortVariable variable with ConceptInstance(virtualModelInstance=container);
+
+	// 	create(List<String> aPath, PortVariable aVariable) {
+	// 		path = parameters.aPath;
+	// 		variable = parameters.aVariable;
+	// 	}
+	// }
+
+	// /** Validates and stores the wiring for one hybrid model. */
+	// public concept ModelConnections {
+	// 	ModelLink[0,*] links with ConceptInstance(virtualModelInstance=container);
+
+	// 	create() {
+	// 	}
+
+	// 	// ---------------------------------------------------------------------------------
+	// 	// Public operations
+	// 	// ---------------------------------------------------------------------------------
+
+	// 	public ModelLink connectVariables(List<PredictiveModel> models, PortVariable output, PortVariable input) {
+	// 		PredictiveModel source = this.variableOwner(parameters.models, parameters.output);
+	// 		if (source == null) {
+	// 			return null;
+	// 		}
+	// 		PredictiveModel target = this.variableOwner(parameters.models, parameters.input);
+	// 		if (target == null) {
+	// 			return null;
+	// 		}
+	// 		String error = this.checkLink(source, parameters.output, target, parameters.input);
+	// 		if (error != null) {
+	// 			log ("Invalid link: " + error);
+	// 			return null;
+	// 		}
+	// 		ModelLink link = new ModelLink(parameters.output, parameters.input);
+	// 		links.add(link);
+	// 		return link;
+	// 	}
+
+	// 	public List<ModelLink> connectPorts(List<PredictiveModel> models, Port outputPort, Port inputPort) {
+	// 		PredictiveModel source = this.portOwner(parameters.models, parameters.outputPort, "output port");
+	// 		if (source == null) {
+	// 			return null;
+	// 		}
+	// 		PredictiveModel target = this.portOwner(parameters.models, parameters.inputPort, "input port");
+	// 		if (target == null) {
+	// 			return null;
+	// 		}
+
+	// 		List<PathedVariable> outputs = new ArrayList<PathedVariable>();
+	// 		List<PathedVariable> inputs = new ArrayList<PathedVariable>();
+	// 		String error = this.collectVariables(parameters.outputPort, new ArrayList<String>(), new ArrayList<Port>(), outputs);
+	// 		if (error != null) {
+	// 			log ("Invalid link: " + error);
+	// 			return null;
+	// 		}
+	// 		error = this.collectVariables(parameters.inputPort, new ArrayList<String>(), new ArrayList<Port>(), inputs);
+	// 		if (error != null) {
+	// 			log ("Invalid link: " + error);
+	// 			return null;
+	// 		}
+
+	// 		// The two ports must have the same nonempty set of variable paths
+	// 		// (paths are unique inside each port, see collectVariables).
+	// 		boolean matching = true;
+	// 		if (outputs.size() == 0) {
+	// 			matching = false;
+	// 		}
+	// 		if (outputs.size() != inputs.size()) {
+	// 			matching = false;
+	// 		}
+	// 		if (matching) {
+	// 			for (PathedVariable o : outputs) {
+	// 				if (this.findByPath(inputs, o.path) == null) {
+	// 					matching = false;
+	// 				}
+	// 			}
+	// 		}
+	// 		if (!matching) {
+	// 			log ("Ports must have matching, nonempty variable paths");
+	// 			return null;
+	// 		}
+
+	// 		// Stage every link first so a failure in a later pair leaves the wiring unchanged.
+	// 		List<ModelLink> pending = new ArrayList<ModelLink>();
+	// 		List<PortVariable> destinations = new ArrayList<PortVariable>();
+	// 		for (PathedVariable o : outputs) {
+	// 			PortVariable outVar = o.variable;
+	// 			PortVariable inVar = this.findByPath(inputs, o.path).variable;
+	// 			// Port ownership alone does not rule out a variable shared with another model.
+	// 			if (this.variableOwner(models, outVar) == null) {
+	// 				return null;
+	// 			}
+	// 			if (this.variableOwner(models, inVar) == null) {
+	// 				return null;
+	// 			}
+	// 			if (destinations.contains(inVar)) {
+	// 				log ("The same input appears at multiple port paths: " + inVar.name);
+	// 				return null;
+	// 			}
+	// 			destinations.add(inVar);
+	// 			String linkError = this.checkLink(source, outVar, target, inVar);
+	// 			if (linkError != null) {
+	// 				log ("Invalid link: " + linkError);
+	// 				return null;
+	// 			}
+	// 			pending.add(new ModelLink(outVar, inVar));
+	// 		}
+	// 		for (ModelLink l : pending) {
+	// 			links.add(l);
+	// 		}
+	// 		return pending;
+	// 	}
+
+	// 	// ---------------------------------------------------------------------------------
+	// 	// Validation. Returns an error message, or null when the link is valid.
+	// 	// ---------------------------------------------------------------------------------
+
+	// 	private String checkLink(PredictiveModel source, PortVariable output, PredictiveModel target, PortVariable input) {
+	// 		if (parameters.source == parameters.target) {
+	// 			return "A link must connect two distinct models";
+	// 		}
+	// 		String endpoints = source.name + "." + output.name + " -> " + target.name + "." + input.name;
+
+	// 		if (output.inOut != InOut.OUT) {
+	// 			return "Expected OUT -> IN: " + endpoints;
+	// 		}
+	// 		if (input.inOut != InOut.IN) {
+	// 			return "Expected OUT -> IN: " + endpoints;
+	// 		}
+
+	// 		boolean typesOk = true;
+	// 		if (output.dataType == null) {
+	// 			typesOk = false;
+	// 		}
+	// 		if (input.dataType == null) {
+	// 			typesOk = false;
+	// 		}
+	// 		if (typesOk) {
+	// 			if (output.dataType.typeName != input.dataType.typeName) {
+	// 				typesOk = false;
+	// 			}
+	// 			if (output.dataType.precision != input.dataType.precision) {
+	// 				typesOk = false;
+	// 			}
+	// 			if (!output.dataType.shape.equals(input.dataType.shape)) {
+	// 				typesOk = false;
+	// 			}
+	// 		}
+	// 		if (!typesOk) {
+	// 			return "Incompatible data types: " + endpoints;
+	// 		}
+
+	// 		boolean unitsOk = true;
+	// 		if (output.unit == null) {
+	// 			unitsOk = false;
+	// 		}
+	// 		if (input.unit == null) {
+	// 			unitsOk = false;
+	// 		}
+	// 		if (unitsOk) {
+	// 			if (output.unit.ucumCode != input.unit.ucumCode) {
+	// 				unitsOk = false;
+	// 			}
+	// 		}
+	// 		if (!unitsOk) {
+	// 			return "Incompatible units: " + endpoints;
+	// 		}
+
+	// 		for (ModelLink existing : links) {
+	// 			if (existing.input == input) {
+	// 				return "Input already connected: " + endpoints;
+	// 			}
+	// 		}
+	// 		return null;
+	// 	}
+
+	// 	// ---------------------------------------------------------------------------------
+	// 	// Ownership
+	// 	// ---------------------------------------------------------------------------------
+
+	// 	/** The single model of the hybrid owning the variable, or null (after logging why). */
+	// 	private PredictiveModel variableOwner(List<PredictiveModel> models, PortVariable aVariable) {
+	// 		String endpoint = "null variable";
+	// 		if (aVariable != null) {
+	// 			endpoint = "variable " + aVariable.name;
+	// 		}
+	// 		PredictiveModel owner = null;
+	// 		for (PredictiveModel m : models) {
+	// 			if (m != null) {
+	// 				if (m != owner) {
+	// 					if (this.owns(m, aVariable)) {
+	// 						if (owner != null) {
+	// 							log ("Multiple models own " + endpoint);
+	// 							return null;
+	// 						}
+	// 						owner = m;
+	// 					}
+	// 				}
+	// 			}
+	// 		}
+	// 		if (owner == null) {
+	// 			log ("No model in this hybrid owns " + endpoint);
+	// 			return null;
+	// 		}
+	// 		return owner;
+	// 	}
+
+	// 	/** The single model of the hybrid owning the port, or null (after logging why). */
+	// 	private PredictiveModel portOwner(List<PredictiveModel> models, Port aPort, String endpoint) {
+	// 		PredictiveModel owner = null;
+	// 		for (PredictiveModel m : models) {
+	// 			if (m != null) {
+	// 				if (m != owner) {
+	// 					if (this.allPorts(m).contains(aPort)) {
+	// 						if (owner != null) {
+	// 							log ("Multiple models own " + endpoint);
+	// 							return null;
+	// 						}
+	// 						owner = m;
+	// 					}
+	// 				}
+	// 			}
+	// 		}
+	// 		if (owner == null) {
+	// 			log ("No model in this hybrid owns " + endpoint);
+	// 			return null;
+	// 		}
+	// 		return owner;
+	// 	}
+
+	// 	/** Ownership means the exact variable is declared on the model or in one of its ports. */
+	// 	private boolean owns(PredictiveModel aModel, PortVariable aVariable) {
+	// 		if (aVariable == null) {
+	// 			return false;
+	// 		}
+	// 		if (aModel.ports.variables.contains(aVariable)) {
+	// 			return true;
+	// 		}
+	// 		for (Port p : this.allPorts(aModel)) {
+	// 			if (p.variables.contains(aVariable)) {
+	// 				return true;
+	// 			}
+	// 		}
+	// 		return false;
+	// 	}
+
+	// 	/** All ports of a model, at any nesting depth (each visited once, so cycles are harmless). */
+	// 	private List<Port> allPorts(PredictiveModel aModel) {
+	// 		List<Port> visited = new ArrayList<Port>();
+	// 		for (Port p : aModel.ports.ports) {
+	// 			this.collectPorts(p, visited);
+	// 		}
+	// 		return visited;
+	// 	}
+
+	// 	private void collectPorts(Port aPort, List<Port> visited) {
+	// 		if (!visited.contains(aPort)) {
+	// 			visited.add(aPort);
+	// 			for (Port child : aPort.ports) {
+	// 				this.collectPorts(child, visited);
+	// 			}
+	// 		}
+	// 	}
+
+	// 	// ---------------------------------------------------------------------------------
+	// 	// Variable paths. Path segments are list elements (not a joined string), so a name
+	// 	// containing a separator cannot collide with nesting.
+	// 	// ---------------------------------------------------------------------------------
+
+	// 	/** Collects every variable under aPort with its path. Returns an error message or null. */
+	// 	private String collectVariables(Port aPort, List<String> path, List<Port> ancestors, List<PathedVariable> collected) {
+	// 		if (ancestors.contains(aPort)) {
+	// 			return "Cyclic port nesting at " + path;
+	// 		}
+	// 		ancestors.add(aPort);
+	// 		for (PortVariable v : aPort.variables) {
+	// 			List<String> variablePath = new ArrayList<String>(path);
+	// 			variablePath.add(v.name);
+	// 			if (this.findByPath(collected, variablePath) != null) {
+	// 				return "Ambiguous variable path: " + variablePath;
+	// 			}
+	// 			collected.add(new PathedVariable(variablePath, v));
+	// 		}
+	// 		for (Port child : aPort.ports) {
+	// 			List<String> childPath = new ArrayList<String>(path);
+	// 			childPath.add(child.name);
+	// 			String error = this.collectVariables(child, childPath, ancestors, collected);
+	// 			if (error != null) {
+	// 				return error;
+	// 			}
+	// 		}
+	// 		ancestors.remove(aPort);
+	// 		return null;
+	// 	}
+
+	// 	private PathedVariable findByPath(List<PathedVariable> entries, List<String> aPath) {
+	// 		for (PathedVariable e : entries) {
+	// 			if (e.path.equals(aPath)) {
+	// 				return e;
+	// 			}
+	// 		}
+	// 		return null;
+	// 	}
+	// }
 }

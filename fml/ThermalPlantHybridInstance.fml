@@ -1,0 +1,189 @@
+// =====================================================================================
+// Atomic simulation model: thermalPlant
+// =====================================================================================
+public concept ThermalPlantSim extends SimulationModel {
+
+	create() {
+		super("thermalPlant", "Physics-based thermal plant (Modelica/FMU)");
+
+		PortVariable ambientTemp = new PortVariable("ambient_temp", "Ambient temperature", "IN", real64(), degC());
+		ambientTemp.withQuantityKind("Temperature");
+		PortVariable inputPower = new PortVariable("input_power", "Applied heater power", "IN", real64(), watt());
+		inputPower.withQuantityKind("Power");
+		inputPower.withValidity(new RangeDomain(0.0, 500.0, "physical", "heater rating"));
+		PortVariable tempSim = new PortVariable("temp_sim", "Simulated plant temperature", "OUT", real64(), degC());
+		tempSim.withQuantityKind("Temperature");
+		tempSim.withDefault(20.0);   // initial plant temperature
+
+		this.ports.addVariable(ambientTemp);
+		this.ports.addVariable(inputPower);
+		this.ports.addVariable(tempSim);
+
+		Parameter rTh = new Parameter("R_th", "Thermal resistance", real64(), kelvinPerWatt());
+		rTh.withDefault(0.05);
+		Parameter cTh = new Parameter("C_th", "Heat capacity", real64(), joulePerKelvin());
+		cTh.withDefault(2000.0);
+		this.parameters.addParameter(rTh);
+		this.parameters.addParameter(cTh);
+	}
+
+	/** First-order plant, explicit Euler: C * dT/dt = (Tamb - T) / R + P. */
+	protected void computeStep(double aTime, double aStepSize) {
+		double ambient = this.getValue(this.portVariable("ambient_temp"));
+		double power = this.getValue(this.portVariable("input_power"));
+		double current = this.getValue(this.portVariable("temp_sim"));
+		double r = this.parameterDefault("R_th");
+		double c = this.parameterDefault("C_th");
+		double derivative = ((ambient - current) / r + power) / c;
+		this.store(this.portVariable("temp_sim"), current + parameters.aStepSize * derivative);
+	}
+
+	// ---- lookups in the existing collections ----
+
+	public PortVariable portVariable(String aName) {
+		for (PortVariable v : this.ports.variables) {
+			if (v.name == parameters.aName) {
+				return v;
+			}
+		}
+		return null;
+	}
+
+	protected double parameterDefault(String aName) {
+		for (Parameter p : this.parameters.parameters) {
+			if (p.name == parameters.aName) {
+				return p.defaultValue;
+			}
+		}
+		return 0.0;
+	}
+}
+
+// =====================================================================================
+// Atomic ML model: residualCompute
+// =====================================================================================
+public concept ResidualMLP extends MlModel {
+
+	create() {
+		super("residualCompute", "Learns the error of the thermal simulation");
+		framework = "PyTorch";
+
+		PortVariable ambientTemp = new PortVariable("ambient_temp", "Ambient temperature", "IN", real64(), degC());
+		ambientTemp.withValidity(new RangeDomain(-10.0, 40.0, "training envelope", "ambient range seen in training"));
+		PortVariable inputPower = new PortVariable("input_power", "Applied heater power", "IN", real64(), watt());
+		inputPower.withValidity(new RangeDomain(0.0, 500.0, "training envelope", "power range seen in training"));
+		PortVariable tempSim = new PortVariable("temp_sim", "Simulated temperature", "IN", real64(), degC());
+		PortVariable tempResidual = new PortVariable("temp_residual", "Predicted simulation error", "OUT", real64(), kelvin());
+		tempResidual.withQuantityKind("TemperatureDifference");
+
+		this.ports.addVariable(ambientTemp);
+		this.ports.addVariable(inputPower);
+		this.ports.addVariable(tempSim);
+		this.ports.addVariable(tempResidual);
+	}
+
+	/** PLACEHOLDER: the PyTorch weights are loaded outside FML. */
+	protected boolean loadWeights(String aPath) {
+		return true;
+	}
+
+	/** PLACEHOLDER: call the real network (inputs via getValue, output via store). */
+	protected void computeInference() {
+		this.store(this.portVariable("temp_residual"), 0.0);
+	}
+
+	protected double trainEpoch(int anEpoch) {
+		return 0.0;
+	}
+
+	public PortVariable portVariable(String aName) {
+		for (PortVariable v : this.ports.variables) {
+			if (v.name == parameters.aName) {
+				return v;
+			}
+		}
+		return null;
+	}
+}
+
+// =====================================================================================
+// Hybrid model: its only ports are ambient_temp, input_power (IN) and temp_pred (OUT)
+// =====================================================================================
+public concept HybridThermalPlant extends HybridModel {
+
+	create() {
+		super("hybridThermalPlant", "Thermal simulation + ML residual correction");
+
+		// interface of the hybrid: ambient_temp, input_power = input ; output = temp_pred
+		this.ports.addVariable(new PortVariable("ambient_temp", "Ambient temperature", "IN", real64(), degC()));
+		this.ports.addVariable(new PortVariable("input_power", "Heater power", "IN", real64(), watt()));
+		this.ports.addVariable(new PortVariable("temp_pred", "Corrected temperature", "OUT", real64(), degC()));
+
+		// sub-models go into predictiveModels
+		ThermalPlantSim sim = new ThermalPlantSim();
+		ResidualMLP ml = new ResidualMLP();
+		this.addPredictiveModel(sim);
+		this.addPredictiveModel(ml);
+
+		// the one model-to-model link: temp_sim (sim OUT) -> temp_sim (ml IN)
+		ModelLink link = this.connectVariables(sim.portVariable("temp_sim"), ml.portVariable("temp_sim"));
+		if (link == null) {
+			log ("Wiring of " + name + " failed, see messages above");
+		}
+	}
+
+	/**
+	 * ambient_temp, input_power = input
+	 * temp_sim      = sim_thermalPlant(ambient_temp, input_power)
+	 * temp_residual = ml_residualCompute(ambient_temp, input_power, temp_sim)
+	 * temp_pred     = temp_sim + temp_residual
+	 */
+	public Double evaluate(double anAmbientTemp, double anInputPower) {
+		ThermalPlantSim sim = this.modelNamed("thermalPlant");
+		ResidualMLP ml = this.modelNamed("residualCompute");
+		if (sim == null) {
+			return null;
+		}
+		if (ml == null) {
+			return null;
+		}
+
+		// temp_sim (inputs set after initialize(), which clears stored values)
+		sim.setupExperiment(0.0, 1.0, 1.0);
+		sim.initialize();
+		sim.setInput(sim.portVariable("ambient_temp"), parameters.anAmbientTemp);
+		sim.setInput(sim.portVariable("input_power"), parameters.anInputPower);
+		sim.run();
+		Double tempSim = sim.getValue(sim.portVariable("temp_sim"));
+		if (tempSim == null) {
+			return null;
+		}
+
+		// temp_residual
+		if (ml.status == "CREATED") {
+			if (!ml.load("residual.pt")) {
+				return null;
+			}
+		}
+		ml.setInput(ml.portVariable("ambient_temp"), parameters.anAmbientTemp);
+		ml.setInput(ml.portVariable("input_power"), parameters.anInputPower);
+		ml.setInput(ml.portVariable("temp_sim"), tempSim);
+		if (!ml.predict()) {
+			return null;
+		}
+		Double tempResidual = ml.getValue(ml.portVariable("temp_residual"));
+
+		// temp_pred = temp_sim + temp_residual ; output = temp_pred
+		return tempSim + tempResidual;
+	}
+
+	/** Finds a sub-model of predictiveModels by name. */
+	protected ModelMIC modelNamed(String aName) {
+		for (ModelMIC m : this.predictiveModels) {
+			if (m.name == parameters.aName) {
+				return m;
+			}
+		}
+		return null;
+	}
+}

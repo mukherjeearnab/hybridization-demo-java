@@ -1,0 +1,214 @@
+// =====================================================================================
+// Fragment to paste inside `model ModelIdentityCards { ... }`
+// Lifecycle: load (or train) -> predict (repeated) -> unload
+// Status values (String): CREATED, LOADED, TRAINED
+// Needs the VariableValue concept declared in SimulationModel.fml (declare it only once).
+// =====================================================================================
+
+/**
+ * A machine-learning model (e.g. PyTorch).
+ * Abstract: loading weights, one inference and one training epoch are framework-specific and
+ * are supplied by the concrete subconcept (e.g. ResidualMLP) through three hooks:
+ * loadWeights(), computeInference() and trainEpoch().
+ *
+ * An ML model is only trustworthy inside its training envelope (the validityDomain of its
+ * input variables); predict() checks it and warns when the inputs are an extrapolation.
+ */
+public abstract concept MlModel extends ModelMIC {
+
+	// --- identification ---
+	String framework;   // e.g. "PyTorch"
+	String modelPath;   // where the weights were loaded from
+
+	// --- runtime state ---
+	String status;
+	int trainedEpochs;
+	double lastLoss;
+	boolean insideEnvelope;   // result of the last input validation
+	VariableValue[0,*] variableValues with ConceptInstance(virtualModelInstance=container);
+
+	create(String aName, String aDescription) {
+		super(parameters.aName, parameters.aDescription);
+		status = "CREATED";
+		trainedEpochs = 0;
+		lastLoss = 0.0;
+		insideEnvelope = true;
+	}
+
+	// ---------------------------------------------------------------------------------
+	// Lifecycle
+	// ---------------------------------------------------------------------------------
+
+	/** Loads trained weights. Returns true on success. */
+	public boolean load(String aModelPath) {
+		if (!this.loadWeights(parameters.aModelPath)) {
+			log ("Could not load weights from " + parameters.aModelPath);
+			return false;
+		}
+		modelPath = parameters.aModelPath;
+		status = "LOADED";
+		return true;
+	}
+
+	/** Forgets the loaded weights and every stored value. */
+	public void unload() {
+		variableValues.clear();
+		modelPath = null;
+		status = "CREATED";
+	}
+
+	/** Trains for anEpochCount more epochs (from scratch or continuing a loaded model). */
+	public void train(int anEpochCount) {
+		if (parameters.anEpochCount <= 0) {
+			log ("The number of epochs must be positive");
+			return;
+		}
+		int done = 0;
+		while (done < parameters.anEpochCount) {
+			lastLoss = this.trainEpoch(trainedEpochs);
+			trainedEpochs = trainedEpochs + 1;
+			done = done + 1;
+		}
+		status = "TRAINED";
+	}
+
+	/**
+	 * Runs one inference: validates the inputs, then reads them with getValue() and writes the
+	 * outputs with store() inside computeInference(). Returns false if nothing was computed.
+	 */
+	public boolean predict() {
+		if (status != "LOADED") {
+			if (status != "TRAINED") {
+				log ("load() or train() must be called before predict()");
+				return false;
+			}
+		}
+		insideEnvelope = true;
+		if (!this.validateInputs()) {
+			log ("Prediction aborted: some inputs have no value");
+			return false;
+		}
+		if (!insideEnvelope) {
+			log ("Warning: inputs are outside the training envelope, the prediction is an extrapolation");
+		}
+		this.computeInference();
+		return true;
+	}
+
+	/** True if the last predict() saw every input inside its validity domain. */
+	public boolean isInsideEnvelope() {
+		return insideEnvelope;
+	}
+
+	// ---------------------------------------------------------------------------------
+	// Variable access
+	// ---------------------------------------------------------------------------------
+
+	public void setInput(PortVariable aVariable, double aValue) {
+		if (parameters.aVariable.inOut != "IN") {
+			log ("Not an input variable: " + parameters.aVariable.name);
+			return;
+		}
+		this.store(parameters.aVariable, parameters.aValue);
+	}
+
+	/** Current value of any port variable, or null if it has no value yet. */
+	public Double getValue(PortVariable aVariable) {
+		VariableValue found = this.findValue(parameters.aVariable);
+		if (found == null) {
+			return null;
+		}
+		return found.value;
+	}
+
+	// ---------------------------------------------------------------------------------
+	// To be implemented by the concrete ML model
+	// ---------------------------------------------------------------------------------
+
+	/** Loads the weights found at aPath into the framework. Returns true on success. */
+	protected abstract boolean loadWeights(String aPath);
+
+	/** One forward pass: reads inputs with getValue(), writes outputs with store(). */
+	protected abstract void computeInference();
+
+	/** Trains one epoch (anEpoch counts from 0) and returns the resulting loss. */
+	protected abstract double trainEpoch(int anEpoch);
+
+	// ---------------------------------------------------------------------------------
+	// Input validation: every input needs a value; values outside the validity domain
+	// (the training envelope) only clear insideEnvelope.
+	// ---------------------------------------------------------------------------------
+
+	protected boolean validateInputs() {
+		boolean ok = true;
+		for (PortVariable v : this.ports.variables) {
+			if (!this.validateVariable(v)) {
+				ok = false;
+			}
+		}
+		for (Port p : this.ports.ports) {
+			if (!this.validatePort(p)) {
+				ok = false;
+			}
+		}
+		return ok;
+	}
+
+	protected boolean validatePort(Port aPort) {
+		boolean ok = true;
+		for (PortVariable v : parameters.aPort.variables) {
+			if (!this.validateVariable(v)) {
+				ok = false;
+			}
+		}
+		for (Port child : parameters.aPort.ports) {
+			if (!this.validatePort(child)) {
+				ok = false;
+			}
+		}
+		return ok;
+	}
+
+	protected boolean validateVariable(PortVariable aVariable) {
+		if (parameters.aVariable.inOut != "IN") {
+			return true;
+		}
+		Double current = this.getValue(parameters.aVariable);
+		if (current == null) {
+			log ("No value for input " + parameters.aVariable.name);
+			return false;
+		}
+		if (parameters.aVariable.validityDomain != null) {
+			if (!parameters.aVariable.validityDomain.contains(current)) {
+				log ("Input " + parameters.aVariable.name + " = " + current + " is outside its validity domain "
+						+ parameters.aVariable.validityDomain.toText());
+				insideEnvelope = false;
+			}
+		}
+		return true;
+	}
+
+	// ---------------------------------------------------------------------------------
+	// Helpers (same as in SimulationModel)
+	// ---------------------------------------------------------------------------------
+
+	/** Creates or updates the stored value of a variable (also used to write outputs). */
+	protected void store(PortVariable aVariable, double aValue) {
+		VariableValue existing = this.findValue(parameters.aVariable);
+		if (existing == null) {
+			variableValues.add(new VariableValue(parameters.aVariable, parameters.aValue));
+		}
+		else {
+			existing.value = parameters.aValue;
+		}
+	}
+
+	protected VariableValue findValue(PortVariable aVariable) {
+		for (VariableValue v : variableValues) {
+			if (v.variable == parameters.aVariable) {
+				return v;
+			}
+		}
+		return null;
+	}
+}

@@ -1,0 +1,203 @@
+// =====================================================================================
+// Fragment to paste inside `model ModelIdentityCards { ... }`
+// Lifecycle inspired by FMI co-simulation:
+//   setupExperiment -> initialize -> step (repeated) / run -> terminate   (reset goes back)
+// Status values (String): CREATED, CONFIGURED, INITIALIZED, FINISHED, TERMINATED
+// =====================================================================================
+
+/** The current runtime value of one port variable of a simulation model. */
+public concept VariableValue {
+	PortVariable variable with ConceptInstance(virtualModelInstance=container);
+	double value;
+
+	create(PortVariable aVariable, double aValue) {
+		variable = parameters.aVariable;
+		value = parameters.aValue;
+	}
+}
+
+/**
+ * A simulation model (e.g. Modelica / FMU based).
+ * Abstract: the numerical computation of one step is technology-specific and is supplied
+ * by the concrete subconcept (e.g. ThermalModel) by implementing computeStep().
+ */
+public abstract concept SimulationModel extends ModelMIC {
+
+	// --- experiment configuration ---
+	double startTime;
+	double stopTime;
+	double stepSize;
+
+	// --- runtime state ---
+	double currentTime;
+	String status;
+	VariableValue[0,*] variableValues with ConceptInstance(virtualModelInstance=container);
+
+	create(String aName, String aDescription) {
+		super(parameters.aName, parameters.aDescription);
+		startTime = 0.0;
+		stopTime = 0.0;
+		stepSize = 0.0;
+		currentTime = 0.0;
+		status = "CREATED";
+	}
+
+	// ---------------------------------------------------------------------------------
+	// Lifecycle
+	// ---------------------------------------------------------------------------------
+
+	/** Defines the simulated time span and the (fixed) communication step size. */
+	public void setupExperiment(double aStartTime, double aStopTime, double aStepSize) {
+		if (parameters.aStepSize <= 0.0) {
+			log ("Step size must be positive");
+			return;
+		}
+		if (parameters.aStopTime <= parameters.aStartTime) {
+			log ("Stop time must be after start time");
+			return;
+		}
+		startTime = parameters.aStartTime;
+		stopTime = parameters.aStopTime;
+		stepSize = parameters.aStepSize;
+		status = "CONFIGURED";
+	}
+
+	/** Moves to start time and loads the default value of every port variable that has one. */
+	public void initialize() {
+		if (status != "CONFIGURED") {
+			log ("setupExperiment() must be called before initialize()");
+			return;
+		}
+		variableValues.clear();
+		currentTime = startTime;
+		for (PortVariable v : this.ports.variables) {
+			this.loadDefault(v);
+		}
+		for (Port p : this.ports.ports) {
+			this.loadPortDefaults(p);
+		}
+		status = "INITIALIZED";
+	}
+
+	/** Advances the simulation by one step. Returns false if no step was performed. */
+	public boolean step() {
+		if (status != "INITIALIZED") {
+			log ("initialize() must be called before step()");
+			return false;
+		}
+		if (!this.hasNextStep()) {
+			status = "FINISHED";
+			return false;
+		}
+		this.computeStep(currentTime, stepSize);
+		currentTime = currentTime + stepSize;
+		if (!this.hasNextStep()) {
+			status = "FINISHED";
+		}
+		return true;
+	}
+
+	/** Runs steps until the stop time is reached. */
+	public void run() {
+		while (this.step()) {
+		}
+	}
+
+	/** True while one more full step fits before the stop time (small tolerance for rounding). */
+	public boolean hasNextStep() {
+		return currentTime + stepSize <= stopTime + 0.000000001;
+	}
+
+	/** Goes back to the configured state: time rewound, values cleared. */
+	public void reset() {
+		variableValues.clear();
+		currentTime = startTime;
+		status = "CONFIGURED";
+	}
+
+	/** Ends the experiment. */
+	public void terminate() {
+		status = "TERMINATED";
+	}
+
+	public boolean isFinished() {
+		return status == "FINISHED";
+	}
+
+	// ---------------------------------------------------------------------------------
+	// Variable access
+	// ---------------------------------------------------------------------------------
+
+	/** Sets the value of an input variable, warning if it leaves its validity domain. */
+	public void setInput(PortVariable aVariable, double aValue) {
+		if (parameters.aVariable.inOut != "IN") {
+			log ("Not an input variable: " + parameters.aVariable.name);
+			return;
+		}
+		if (parameters.aVariable.validityDomain != null) {
+			if (!parameters.aVariable.validityDomain.contains(parameters.aValue)) {
+				log ("Warning: " + parameters.aVariable.name + " = " + parameters.aValue + " is outside its validity domain "
+						+ parameters.aVariable.validityDomain.toText());
+			}
+		}
+		this.store(parameters.aVariable, parameters.aValue);
+	}
+
+	/** Current value of any port variable, or null if it has no value yet. */
+	public Double getValue(PortVariable aVariable) {
+		VariableValue found = this.findValue(parameters.aVariable);
+		if (found == null) {
+			return null;
+		}
+		return found.value;
+	}
+
+	// ---------------------------------------------------------------------------------
+	// To be implemented by the concrete simulation model
+	// ---------------------------------------------------------------------------------
+
+	/**
+	 * Computes one step from aTime to aTime + aStepSize: reads inputs with getValue(),
+	 * writes outputs with store().
+	 */
+	protected abstract void computeStep(double aTime, double aStepSize);
+
+	// ---------------------------------------------------------------------------------
+	// Helpers
+	// ---------------------------------------------------------------------------------
+
+	/** Creates or updates the stored value of a variable (also used to write outputs). */
+	protected void store(PortVariable aVariable, double aValue) {
+		VariableValue existing = this.findValue(parameters.aVariable);
+		if (existing == null) {
+			variableValues.add(new VariableValue(parameters.aVariable, parameters.aValue));
+		}
+		else {
+			existing.value = parameters.aValue;
+		}
+	}
+
+	protected VariableValue findValue(PortVariable aVariable) {
+		for (VariableValue v : variableValues) {
+			if (v.variable == parameters.aVariable) {
+				return v;
+			}
+		}
+		return null;
+	}
+
+	protected void loadDefault(PortVariable aVariable) {
+		if (parameters.aVariable.defaultValue != null) {
+			this.store(parameters.aVariable, parameters.aVariable.defaultValue);
+		}
+	}
+
+	protected void loadPortDefaults(Port aPort) {
+		for (PortVariable v : parameters.aPort.variables) {
+			this.loadDefault(v);
+		}
+		for (Port child : parameters.aPort.ports) {
+			this.loadPortDefaults(child);
+		}
+	}
+}
